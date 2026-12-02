@@ -116,6 +116,7 @@ exports.getRemateCompanies =
         FROM companies c
 
         WHERE c.is_active = true
+          AND c.company_type = 'auction_house'
 
         ORDER BY has_live DESC, c.name ASC
       `);

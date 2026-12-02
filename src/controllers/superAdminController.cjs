@@ -126,6 +126,10 @@ exports.createRemateCompany =
   async (req, res) => {
 
     try {
+      if (req.user?.role !== 'super_admin') {
+        return res.status(403).json({ error: 'No autorizado' });
+      }
+
 
       const {
 
@@ -200,6 +204,7 @@ exports.createRemateCompany =
           timezone,
           currency,
           language,
+          company_type,
           is_active
 
         )
@@ -211,6 +216,7 @@ exports.createRemateCompany =
           $3,
           $4,
           $5,
+          'auction_house',
           true
 
         )
@@ -553,6 +559,10 @@ exports.updateRemateCompany =
   async (req, res) => {
 
     try {
+      if (req.user?.role !== 'super_admin') {
+        return res.status(403).json({ error: 'No autorizado' });
+      }
+
 
       const { id } =
           req.params;
@@ -595,6 +605,7 @@ exports.updateRemateCompany =
             )
 
         WHERE id = $6
+          AND company_type = 'auction_house'
 
         RETURNING *
         `,
@@ -613,6 +624,10 @@ exports.updateRemateCompany =
           id,
         ],
       );
+
+      if (result.rows.length === 0) {
+        return res.status(404).json({ error: 'Rematadora no encontrada' });
+      }
 
       res.json(
         result.rows[0],
