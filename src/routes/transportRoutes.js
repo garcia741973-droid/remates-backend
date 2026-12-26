@@ -3,6 +3,22 @@ const router = express.Router();
 
 const { requireAuth } = require('../middleware/authMiddleware');
 
+// PT01.02 — administration only; ownership and trip access remain unchanged.
+const fleet = require('../services/transportFleetService').createFleetHandlers(require('../config/db').pool);
+router.post('/fleets', requireAuth, fleet.create);
+router.get('/fleets', requireAuth, fleet.list);
+router.post('/fleets/invitations/preview', requireAuth, fleet.previewInvite);
+router.post('/fleets/invitations/accept', requireAuth, fleet.acceptInvite);
+router.put('/fleets/:fleet_id', requireAuth, fleet.update);
+router.delete('/fleets/:fleet_id', requireAuth, fleet.archive);
+router.get('/fleets/:fleet_id/trucks', requireAuth, fleet.trucks);
+router.post('/fleets/:fleet_id/trucks', requireAuth, fleet.linkOwn);
+router.delete('/fleets/:fleet_id/trucks/:truck_id', requireAuth, fleet.unlink);
+router.post('/fleets/:fleet_id/invitations', requireAuth, fleet.invite);
+router.get('/fleets/:fleet_id/invitations', requireAuth, fleet.invitations);
+router.delete('/fleets/:fleet_id/invitations/:invite_id', requireAuth, fleet.revokeInvite);
+
+
 const upload =
   require('../middleware/uploadMiddleware');
 
