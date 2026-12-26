@@ -28,425 +28,164 @@ const {
   sendSlaughterhouseOperatorNotification,
 } = require('../services/notificationService');
 
-const registerTruck = async (req, res) => {
+// PT01.01 — API antigua de un vehículo y API explícita multivehículo.
+const {
+  BUSY_SQL, PROPOSAL_SQL, httpError, positiveId, normalizedPlate,
+  ownedTruck, busyTrip, transaction, respondTruckError,
+} = require('../services/transportTruckService');
+
+const truckPayload = (body) => [
+  normalizedPlate(body.plate), body.brand, body.model, body.year,
+  body.truck_type, body.capacity_large, body.capacity_small,
+  body.has_trailer, body.trailer_capacity, body.front_photo,
+  body.side_photo, body.ownership_doc,
+];
+
+async function registerTruckInternal(req, res, multiple) {
   try {
     const userId = req.user.user_id;
-
-    const {
-      plate,
-      brand,
-      model,
-      year,
-      truck_type,
-      capacity_large,
-      capacity_small,
-      has_trailer,
-      trailer_capacity,
-      front_photo,
-      side_photo,
-      ownership_doc,
-    } = req.body;
-
-    const existingTruck = await pool.query(
-    `
-    SELECT id
-    FROM transporter_trucks
-    WHERE user_id = $1
-        AND is_active = true
-    LIMIT 1
-    `,
-    [userId]
-    );
-
-    if (existingTruck.rows.length > 0) {
-    return res.status(400).json({
-        error: 'Ya tienes un camión registrado',
+    const fields = truckPayload(req.body);
+    const truck = await transaction(pool, async (db) => {
+      // Serialize first registration for older clients even after the old index is removed.
+      const owner = await db.query('SELECT id FROM users WHERE id = $1 AND is_active = true FOR UPDATE', [userId]);
+      if (!owner.rows.length) throw httpError(403, 'Cuenta no disponible');
+      if (!multiple) {
+        const existing = await db.query('SELECT id FROM transporter_trucks WHERE user_id = $1 AND is_active = true LIMIT 1', [userId]);
+        if (existing.rows.length) throw httpError(400, 'Ya tienes un camión registrado');
+      }
+      const r = await db.query(
+        `INSERT INTO transporter_trucks
+          (user_id,plate,brand,model,year,truck_type,capacity_large,capacity_small,
+           has_trailer,trailer_capacity,front_photo,side_photo,ownership_doc)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
+        [userId, ...fields]);
+      return r.rows[0];
     });
-    }
-
-    const result = await pool.query(
-      `
-      INSERT INTO transporter_trucks (
-        user_id,
-        plate,
-        brand,
-        model,
-        year,
-        truck_type,
-        capacity_large,
-        capacity_small,
-        has_trailer,
-        trailer_capacity,
-        front_photo,
-        side_photo,
-        ownership_doc
-      )
-      VALUES (
-        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13
-      )
-      RETURNING *
-      `,
-      [
-        userId,
-        plate,
-        brand,
-        model,
-        year,
-        truck_type,
-        capacity_large,
-        capacity_small,
-        has_trailer,
-        trailer_capacity,
-        front_photo,
-        side_photo,
-        ownership_doc,
-      ]
-    );
-
-    res.json(result.rows[0]);
+    return res.json(truck);
   } catch (error) {
-    console.error(error);
-    res.status(500).json({
-      error: 'Error registrando camión',
-    });
+    return respondTruckError(res, error, 'Error registrando camión');
   }
-};
+}
+const registerTruck = (req, res) => registerTruckInternal(req, res, false);
+const registerFleetTruck = (req, res) => registerTruckInternal(req, res, true);
 
 const getMyTruck = async (req, res) => {
   try {
-    const userId = req.user.user_id;
-
-    const result = await pool.query(
-      `
-      SELECT *
-      FROM transporter_trucks
-      WHERE user_id = $1
-        AND is_active = true
-      LIMIT 1
-      `,
-      [userId]
-    );
-
-    res.json(
-      result.rows[0] || null
-    );
-
+    // Preserve object/null response for the published client.
+    const r = await pool.query(
+      'SELECT * FROM transporter_trucks WHERE user_id = $1 AND is_active = true ORDER BY id LIMIT 1',
+      [req.user.user_id]);
+    return res.json(r.rows[0] || null);
   } catch (error) {
-    console.error(error);
-
-    res.status(500).json({
-      error: 'Error obteniendo camión',
-    });
+    return respondTruckError(res, error, 'Error obteniendo camión');
+  }
+};
+const getMyTrucks = async (req, res) => {
+  try {
+    const r = await pool.query(
+      `SELECT t.*, EXISTS (
+          SELECT 1 FROM transport_negotiations n
+          WHERE n.truck_id = t.id AND n.status IN (${BUSY_SQL})
+        ) AS is_busy
+        FROM transporter_trucks t WHERE t.user_id = $1 AND t.is_active = true ORDER BY t.id`,
+      [req.user.user_id]);
+    return res.json(r.rows);
+  } catch (error) {
+    return respondTruckError(res, error, 'Error obteniendo camiones');
   }
 };
 
 const toggleTruckAvailability = async (req, res) => {
   try {
     const userId = req.user.user_id;
-    const { is_available } = req.body;
-
-    // Verificar si tiene viaje activo
-    const activeTrip = await pool.query(
-      `
-      SELECT id
-      FROM transport_negotiations
-      WHERE transporter_id = $1
-      AND status IN (
-        'payment_pending',
-        'paid',
-        'loading_completed',
-        'trip_active',
-        'in_trip',
-        'delivery_pending'
-      )
-      LIMIT 1
-      `,
-      [userId]
-    );
-
-    if (
-      activeTrip.rows.length > 0 &&
-      is_available === true
-    ) {
-      return res.status(400).json({
-        error:
-          'No puedes activarte mientras tienes un viaje en curso',
-      });
-    }
-
-    const result = await pool.query(
-      `
-      UPDATE transporter_trucks
-      SET is_available = $1
-      WHERE user_id = $2
-      RETURNING *
-      `,
-      [is_available, userId]
-    );
-
-    res.json(result.rows[0]);
-
-  } catch (error) {
-    console.error(error);
-
-    res.status(500).json({
-      error:
-        'Error actualizando disponibilidad',
+    const {is_available, truck_id} = req.body;
+    if (typeof is_available !== 'boolean') throw httpError(400, 'is_available debe ser booleano');
+    const result = await transaction(pool, async (db) => {
+      const truck = await ownedTruck(db, userId, truck_id, {lock:true});
+      if (is_available && await busyTrip(db, truck.id)) {
+        throw httpError(409, 'No puedes activar este camión mientras tiene un viaje en curso');
+      }
+      const r = await db.query(
+        'UPDATE transporter_trucks SET is_available = $1 WHERE id = $2 AND user_id = $3 AND is_active = true RETURNING *',
+        [is_available, truck.id, userId]);
+      return r.rows[0];
     });
+    return res.json(result);
+  } catch (error) {
+    return respondTruckError(res, error, 'Error actualizando disponibilidad');
   }
 };
 
 const updateMyTruck = async (req, res) => {
   try {
     const userId = req.user.user_id;
-
-    const {
-      plate,
-      brand,
-      model,
-      year,
-      truck_type,
-      capacity_large,
-      capacity_small,
-      has_trailer,
-      trailer_capacity,
-      front_photo,
-      side_photo,
-      ownership_doc,
-    } = req.body;
-
-    const result = await pool.query(
-      `
-      UPDATE transporter_trucks
-      SET
-        plate = $1,
-        brand = $2,
-        model = $3,
-        year = $4,
-        truck_type = $5,
-        capacity_large = $6,
-        capacity_small = $7,
-        has_trailer = $8,
-        trailer_capacity = $9,
-        front_photo = COALESCE($10, front_photo),
-        side_photo = COALESCE($11, side_photo),
-        ownership_doc = COALESCE($12, ownership_doc)
-      WHERE user_id = $13
-        AND is_active = true
-      RETURNING *
-      `,
-      [
-        plate,
-        brand,
-        model,
-        year,
-        truck_type,
-        capacity_large,
-        capacity_small,
-        has_trailer,
-        trailer_capacity,
-        front_photo,
-        side_photo,
-        ownership_doc,
-        userId,
-      ]
-    );
-
-    res.json(result.rows[0]);
-
-  } catch (error) {
-    console.error(error);
-
-    res.status(500).json({
-      error: 'Error actualizando camión',
+    const fields = truckPayload(req.body);
+    const result = await transaction(pool, async (db) => {
+      const truck = await ownedTruck(db, userId, req.body.truck_id, {lock:true});
+      // Do not change identity or capacity during an already confirmed journey.
+      if (await busyTrip(db, truck.id)) throw httpError(409, 'No puedes editar este camión mientras tiene un viaje en curso');
+      const r = await db.query(
+        `UPDATE transporter_trucks SET plate=$1,brand=$2,model=$3,year=$4,truck_type=$5,
+          capacity_large=$6,capacity_small=$7,has_trailer=$8,trailer_capacity=$9,
+          front_photo=COALESCE($10,front_photo),side_photo=COALESCE($11,side_photo),
+          ownership_doc=COALESCE($12,ownership_doc)
+          WHERE user_id=$13 AND id=$14 AND is_active=true RETURNING *`,
+        [...fields, userId, truck.id]);
+      return r.rows[0];
     });
+    return res.json(result);
+  } catch (error) {
+    return respondTruckError(res, error, 'Error actualizando camión');
   }
 };
 
-const createTripCashbox = async (
-  req,
-  res
-) => {
+const createTripCashbox = async (req, res) => {
   try {
-    const transporterId =
-      req.user.user_id;
-
-    const {
-      negotiation_id,
-      trip_total,
-      advance_received,
-    } = req.body;
-
-    const openCashbox =
-      await pool.query(
-        `
-        SELECT
-          id,
-          negotiation_id
-        FROM transport_trip_cashboxes
-        WHERE transporter_id = $1
-          AND is_closed = false
-        LIMIT 1
-        `,
-        [transporterId]
-      );
-
-    if (openCashbox.rows.length > 0) {
-      return res.status(400).json({
-        error:
-          'Debes cerrar la caja del viaje actual antes de crear una nueva.',
-        negotiation_id:
-          openCashbox.rows[0].negotiation_id,
-      });
-    }
-
-    const existing =
-      await pool.query(
-        `
-        SELECT id
-        FROM transport_trip_cashboxes
-        WHERE negotiation_id = $1
-        LIMIT 1
-        `,
-        [negotiation_id]
-      );
-
-    if (existing.rows.length > 0) {
-      return res.status(400).json({
-        error:
-          'La caja ya existe',
-      });
-    }
-
-    const cashbox =
-      await pool.query(
-        `
-        INSERT INTO transport_trip_cashboxes (
-          negotiation_id,
-          transporter_id,
-          trip_total,
-          advance_received
-        )
-        VALUES ($1,$2,$3,$4)
-        RETURNING *
-        `,
-        [
-          negotiation_id,
-          transporterId,
-          trip_total || 0,
-          advance_received || 0,
-        ]
-      );
-
-    if (
-      Number(advance_received) > 0
-    ) {
-      await pool.query(
-        `
-        INSERT INTO transport_trip_cashbox_items (
-          cashbox_id,
-          type,
-          category,
-          amount,
-          notes
-        )
-        VALUES ($1,$2,$3,$4,$5)
-        `,
-        [
-          cashbox.rows[0].id,
-          'income',
-          'advance',
-          advance_received,
-          'Adelanto inicial',
-        ]
-      );
-    }
-
-    res.json(cashbox.rows[0]);
-
-  } catch (error) {
-    console.error(error);
-
-    res.status(500).json({
-      error:
-        'Error creando caja',
+    const transporterId = req.user.user_id;
+    const {negotiation_id, trip_total, advance_received} = req.body;
+    const id = positiveId(negotiation_id, 'negotiation_id');
+    const cashbox = await transaction(pool, async (db) => {
+      const negotiation = await db.query(
+        'SELECT id FROM transport_negotiations WHERE id = $1 AND transporter_id = $2 FOR UPDATE',
+        [id,transporterId]);
+      if (!negotiation.rows.length) throw httpError(404, 'Negociación no encontrada');
+      const existing = await db.query('SELECT id FROM transport_trip_cashboxes WHERE negotiation_id = $1', [id]);
+      if (existing.rows.length) throw httpError(400, 'La caja ya existe');
+      const result = await db.query(
+        `INSERT INTO transport_trip_cashboxes (negotiation_id,transporter_id,trip_total,advance_received)
+        VALUES ($1,$2,$3,$4) RETURNING *`, [id,transporterId,trip_total || 0,advance_received || 0]);
+      if (Number(advance_received) > 0) {
+        await db.query(
+          `INSERT INTO transport_trip_cashbox_items (cashbox_id,type,category,amount,notes)
+          VALUES ($1,$2,$3,$4,$5)`, [result.rows[0].id,'income','advance',advance_received,'Adelanto inicial']);
+      }
+      return result.rows[0];
     });
+    return res.json(cashbox);
+  } catch (error) {
+    return respondTruckError(res, error, 'Error creando caja');
   }
 };
 
-const addTripCashboxItem =
-  async (req, res) => {
-    try {
-      const {
-        cashbox_id,
-        type,
-        category,
-        amount,
-        notes,
-      } = req.body;
-
-      const cashbox =
-        await pool.query(
-          `
-          SELECT *
-          FROM transport_trip_cashboxes
-          WHERE id = $1
-          LIMIT 1
-          `,
-          [cashbox_id]
-        );
-
-      if (
-        cashbox.rows.length === 0
-      ) {
-        return res.status(404).json({
-          error:
-            'Caja no encontrada',
-        });
-      }
-
-      if (
-        cashbox.rows[0].is_closed
-      ) {
-        return res.status(400).json({
-          error:
-            'Caja cerrada',
-        });
-      }
-
-      const result =
-        await pool.query(
-          `
-          INSERT INTO transport_trip_cashbox_items (
-            cashbox_id,
-            type,
-            category,
-            amount,
-            notes
-          )
-          VALUES ($1,$2,$3,$4,$5)
-          RETURNING *
-          `,
-          [
-            cashbox_id,
-            type,
-            category,
-            amount,
-            notes || null,
-          ]
-        );
-
-      res.json(result.rows[0]);
-
-    } catch (error) {
-      console.error(error);
-
-      res.status(500).json({
-        error:
-          'Error agregando movimiento',
-      });
-    }
-  };
+const addTripCashboxItem = async (req, res) => {
+  try {
+    const {cashbox_id,type,category,amount,notes} = req.body;
+    const item = await transaction(pool, async (db) => {
+      const box = await db.query(
+        'SELECT * FROM transport_trip_cashboxes WHERE id = $1 AND transporter_id = $2 FOR UPDATE',
+        [positiveId(cashbox_id,'cashbox_id'),req.user.user_id]);
+      if (!box.rows.length) throw httpError(404, 'Caja no encontrada');
+      if (box.rows[0].is_closed) throw httpError(400, 'Caja cerrada');
+      const result = await db.query(
+        `INSERT INTO transport_trip_cashbox_items (cashbox_id,type,category,amount,notes)
+          VALUES ($1,$2,$3,$4,$5) RETURNING *`, [cashbox_id,type,category,amount,notes || null]);
+      return result.rows[0];
+    });
+    return res.json(item);
+  } catch (error) {
+    return respondTruckError(res, error, 'Error agregando movimiento');
+  }
+};
 
 const getTripCashbox =
   async (req, res) => {
@@ -459,10 +198,10 @@ const getTripCashbox =
           `
           SELECT *
           FROM transport_trip_cashboxes
-          WHERE negotiation_id = $1
+          WHERE negotiation_id = $1 AND transporter_id = $2
           LIMIT 1
           `,
-          [negotiation_id]
+          [negotiation_id, req.user.user_id]
         );
 
       if (
@@ -672,103 +411,22 @@ const getMyTruckReviews =
     }
   };
 
-const closeTripCashbox =
-  async (req, res) => {
-    try {
-
-      const transporterId =
-        req.user.user_id;
-
-      const { cashbox_id } =
-        req.body;
-
-      const cashbox =
-        await pool.query(
-          `
-          SELECT *
-          FROM transport_trip_cashboxes
-          WHERE id = $1
-          LIMIT 1
-          `,
-          [cashbox_id]
-        );
-
-      if (
-        cashbox.rows.length === 0
-      ) {
-        return res.status(404).json({
-          error:
-            'Caja no encontrada',
-        });
-      }
-
-      if (
-        cashbox.rows[0].transporter_id !=
-        transporterId
-      ) {
-        return res.status(403).json({
-          error:
-            'No tienes permiso para cerrar esta caja',
-        });
-      }
-
-      if (
-        cashbox.rows[0].is_closed
-      ) {
-        return res.status(400).json({
-          error:
-            'La caja ya fue cerrada',
-        });
-      }
-
-      const result =
-        await pool.query(
-          `
-          UPDATE transport_trip_cashboxes
-          SET
-            is_closed = true,
-            closed_at = NOW()
-          WHERE id = $1
-          RETURNING *
-          `,
-          [cashbox_id]
-        );
-
-      res.json(result.rows[0]);
-
-    } catch (error) {
-
-      console.error(error);
-
-      res.status(500).json({
-        error:
-          'Error cerrando caja',
-      });
-    }
-  };
+const closeTripCashbox = async (req,res) => {
+  try {
+    const result = await pool.query(
+      `UPDATE transport_trip_cashboxes SET is_closed = true, closed_at = NOW()
+        WHERE id = $1 AND transporter_id = $2 AND is_closed = false RETURNING *`,
+      [positiveId(req.body.cashbox_id,'cashbox_id'), req.user.user_id]);
+    if (!result.rows.length) throw httpError(409, 'Caja no disponible o ya cerrada');
+    return res.json(result.rows[0]);
+  } catch (error) {
+    return respondTruckError(res,error,'Error cerrando caja');
+  }
+};
 
 const createGuide = async (req, res) => {
   try {
     const userId = req.user.user_id;
-
-    const truckRes = await pool.query(
-      `
-      SELECT *
-      FROM transporter_trucks
-      WHERE user_id = $1
-        AND is_active = true
-      LIMIT 1
-      `,
-      [userId]
-    );
-
-    if (truckRes.rows.length === 0) {
-      return res.status(400).json({
-        error: 'No tienes camión registrado',
-      });
-    }
-
-    const truck = truckRes.rows[0];
 
     const {
       negotiation_id,
@@ -791,6 +449,17 @@ const createGuide = async (req, res) => {
 
       guide_image_url,
     } = req.body;
+
+    const negotiationId = positiveId(negotiation_id, 'negotiation_id');
+    const truckRes = await pool.query(
+      `SELECT t.* FROM transport_negotiations n JOIN transporter_trucks t ON t.id = n.truck_id
+        WHERE n.id = $1 AND n.transporter_id = $2 AND t.user_id = $2 AND t.is_active = true`,
+      [negotiationId, userId]);
+    if (!truckRes.rows.length) throw httpError(404, 'Negociación o camión no disponible');
+    const truck = truckRes.rows[0];
+    if (req.body.truck_id != null && positiveId(req.body.truck_id) !== truck.id) {
+      throw httpError(409, 'El camión no corresponde a la negociación');
+    }
 
     const shareToken =
     crypto.randomBytes(8)
@@ -1033,11 +702,7 @@ ${process.env.APP_URL}/transport/shared-guide/${shareToken}`;
     res.json(result.rows[0]);
 
   } catch (error) {
-    console.error(error);
-
-    res.status(500).json({
-      error: 'Error creando guía',
-    });
+    return respondTruckError(res, error, 'Error creando guía');
   }
 };
 
@@ -1663,10 +1328,11 @@ const createTransportRequest = async (req, res) => {
     const availableTrucks =
       await pool.query(
         `
-        SELECT user_id
-        FROM transporter_trucks
-        WHERE is_available = true
-          AND is_active = true
+        SELECT DISTINCT t.user_id
+        FROM transporter_trucks t
+        WHERE t.is_available = true
+          AND t.is_active = true
+          AND NOT EXISTS (SELECT 1 FROM transport_negotiations n WHERE n.truck_id = t.id AND n.status IN (${BUSY_SQL}))
         `
       );
 
@@ -1760,7 +1426,8 @@ const getOpenTransportRequests = async (req, res) => {
   try {
     const userId = req.user.user_id;
 
-    const { lat, lng, radius } = req.query;
+    const { lat, lng, radius, truck_id } = req.query;
+    const selectedTruck = truck_id == null ? null : await ownedTruck(pool, userId, truck_id);
 
     const currentLat =
       lat ? parseFloat(lat) : null;
@@ -1887,6 +1554,7 @@ const getOpenTransportRequests = async (req, res) => {
           SELECT request_id
           FROM transport_negotiations
           WHERE transporter_id = $1
+          AND ($2::integer IS NULL OR truck_id = $2)
           AND status IN (
             'open',
             'payment_pending',
@@ -1899,7 +1567,7 @@ const getOpenTransportRequests = async (req, res) => {
         )
       ORDER BY tr.id DESC
       `,
-      [userId]
+      [userId, selectedTruck?.id ?? null]
     );
 
     let requests = result.rows;
@@ -1960,11 +1628,7 @@ const getOpenTransportRequests = async (req, res) => {
     return res.json(requests);
 
   } catch (error) {
-    console.error(error);
-
-    res.status(500).json({
-      error: 'Error obteniendo solicitudes abiertas',
-    });
+    return respondTruckError(res, error, 'Error obteniendo solicitudes');
   }
 };
 
@@ -2138,115 +1802,26 @@ const createTransportNegotiation = async (req, res) => {
       });
     }
 
-    /// 🔥 BUSCAR CAMIÓN ACTIVO
-    const truckRes =
-      await pool.query(
-        `
-        SELECT *
-        FROM transporter_trucks
-        WHERE user_id = $1
-          AND is_active = true
-        LIMIT 1
-        `,
-        [transporterId]
-      );
-
-    if (
-      truckRes.rows.length === 0
-    ) {
-      return res.status(400).json({
-        error:
-          'No tienes camión activo',
-      });
-    }
-
-    const truck =
-      truckRes.rows[0];
-
-    /// 🔥 VERIFICAR VIAJE ACTIVO
-    const activeTrip =
-      await pool.query(
-        `
-        SELECT id
-        FROM transport_negotiations
-        WHERE truck_id = $1
-        AND status IN (
-          'payment_pending',
-          'paid',
-          'loading_completed',
-          'trip_active',
-          'in_trip',
-          'delivery_pending'
-        )
-        LIMIT 1
-        `,
-        [truck.id]
-      );
-
-    if (
-      activeTrip.rows.length > 0
-    ) {
-      return res.status(400).json({
-        error:
-          'Este camión ya tiene un viaje activo',
-      });
-    }
-
-    /// 🔥 VERIFICAR SI YA EXISTE NEGOCIACIÓN ACTIVA
-    const existing =
-      await pool.query(
-        `
-        SELECT *
-        FROM transport_negotiations
-        WHERE request_id = $1
-          AND transporter_id = $2
-          AND status IN (
-            'open',
-            'payment_pending',
-            'paid',
-            'loading_completed',
-            'trip_active',
-            'in_trip',
-            'delivery_pending'
-          )
-        LIMIT 1
-        `,
-        [
-          request_id,
-          transporterId,
-        ]
-      );
-
-    if (
-      existing.rows.length > 0
-    ) {
-      return res.json(
-        existing.rows[0]
-      );
-    }
-
-    /// 🔥 CREAR NUEVA NEGOCIACIÓN
-    const result =
-      await pool.query(
-        `
-        INSERT INTO transport_negotiations (
-          request_id,
-          truck_id,
-          requester_id,
-          transporter_id
-        )
-        VALUES ($1,$2,$3,$4)
-        RETURNING *
-        `,
-        [
-          request_id,
-          truck.id,
-          request.user_id,
-          transporterId,
-        ]
-      );
-    const negotiation =
-    result.rows[0];
+    const outcome = await transaction(pool, async (db) => {
+      const fresh = await db.query(
+        "SELECT id FROM transport_requests WHERE id = $1 AND status = 'open' FOR UPDATE",
+        [request_id]);
+      if (!fresh.rows.length) throw httpError(409, 'Solicitud ya no disponible');
+      const truck = await ownedTruck(db, transporterId, req.body.truck_id, {lock:true});
+      const existing = await db.query(
+        `SELECT * FROM transport_negotiations WHERE request_id = $1 AND truck_id = $2
+          AND transporter_id = $3 AND status IN (${PROPOSAL_SQL}) LIMIT 1`,
+        [request_id, truck.id, transporterId]);
+      if (existing.rows.length) return {negotiation: existing.rows[0], created:false};
+      if (await busyTrip(db, truck.id)) throw httpError(409, 'Este camión ya tiene un viaje activo');
+      const inserted = await db.query(
+        `INSERT INTO transport_negotiations (request_id,truck_id,requester_id,transporter_id)
+          VALUES ($1,$2,$3,$4) RETURNING *`,
+        [request_id,truck.id,request.user_id,transporterId]);
+      return {negotiation:inserted.rows[0], created:true};
+    });
+    const {negotiation} = outcome;
+    if (!outcome.created) return res.json(negotiation);
 
     // =====================================================
     // 🔔 NOTIFICAR NUEVA PROPUESTA
@@ -2258,6 +1833,7 @@ const createTransportNegotiation = async (req, res) => {
     // mantiene el comportamiento original.
     // =====================================================
 
+    try {
     if (
       request.requester_company_id
     ) {
@@ -2330,17 +1906,13 @@ const createTransportNegotiation = async (req, res) => {
 
     }
 
-    res.json(
-    negotiation
-    );
+    } catch (notificationError) {
+      console.error("TRANSPORT PROPOSAL NOTIFICATION ERROR:", notificationError);
+    }
+    return res.json(negotiation);
 
   } catch (error) {
-    console.error(error);
-
-    res.status(500).json({
-      error:
-        'Error creando negociación',
-    });
+    return respondTruckError(res, error, 'Error creando negociación');
   }
 };
 
@@ -3665,6 +3237,12 @@ const acceptTransportNegotiation = async (req, res) => {
     }
 
 
+    if (request.status !== 'open') throw httpError(409, 'Solicitud ya asignada o cerrada');
+    await ownedTruck(client, negotiation.transporter_id, negotiation.truck_id, {lock:true});
+    if (await busyTrip(client, negotiation.truck_id, negotiation.id)) {
+      throw httpError(409, 'Este camión ya está comprometido en otro viaje');
+    }
+
     // =====================================================
     // 🏭 FLUJO CORPORATIVO FRIGORÍFICO
     // =====================================================
@@ -4331,10 +3909,7 @@ Mis viajes → Preparar viaje.`;
     );
 
 
-    return res.status(500).json({
-      error:
-        'Error aceptando negociación',
-    });
+    return respondTruckError(res, error, 'Error aceptando negociación');
 
 
   } finally {
@@ -10765,6 +10340,8 @@ const previewEstanciaRouteCopy = async (req, res) => {
 
 module.exports = {
   registerTruck,
+  registerFleetTruck,
+  getMyTrucks,
   getMyTruck,
   toggleTruckAvailability,
   updateMyTruck,

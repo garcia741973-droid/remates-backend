@@ -8,6 +8,8 @@ const upload =
 
 const {
   registerTruck,
+  registerFleetTruck,
+  getMyTrucks,
   getMyTruck,
   toggleTruckAvailability,
   updateMyTruck,
@@ -76,6 +78,9 @@ router.post(
   requireAuth,
   registerTruck
 );
+
+router.post('/trucks', requireAuth, registerFleetTruck);
+router.get('/my-trucks', requireAuth, getMyTrucks);
 
 router.get(
   '/my-truck',
