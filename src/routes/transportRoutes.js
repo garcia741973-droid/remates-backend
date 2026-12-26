@@ -41,6 +41,7 @@ const {
   createTransportRequest,
   getOpenTransportRequests,
   createTransportNegotiation,
+  getFleetNegotiations,
   sendTransportMessage,
   uploadTransportAttachment,
   getTransportNegotiationDetails,
@@ -198,6 +199,8 @@ router.get(
   requireAuth,
   getOpenTransportRequests
 );
+
+router.get('/fleets/:fleet_id/negotiations', requireAuth, getFleetNegotiations);
 
 router.post(
   '/create-negotiation',

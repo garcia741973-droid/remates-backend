@@ -169,7 +169,9 @@ test('migration adds only fleet tables, guards one active fleet, rollback refuse
 test('routes require auth and no existing route was removed',()=>{
  const s=fs.readFileSync(path.join(__dirname,'../src/routes/transportRoutes.js'),'utf8');
  const lines=s.split('\n').filter(l=>l.includes("'/fleets"));
- assert.equal(lines.length,12);assert(lines.every(l=>l.includes('requireAuth')));
+ assert.equal(lines.length,13);
+ assert(lines.some(l=>l.includes("'/fleets/:fleet_id/negotiations'") && l.includes('getFleetNegotiations')));
+ assert(lines.every(l=>l.includes('requireAuth')));
  assert(s.includes("router.post('/trucks', requireAuth, registerFleetTruck)"));
 });
 test('fleet list only includes administered or personally associated fleets',async()=>{

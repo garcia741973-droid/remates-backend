@@ -33,6 +33,7 @@ const {
   BUSY_SQL, PROPOSAL_SQL, httpError, positiveId, normalizedPlate,
   ownedTruck, busyTrip, transaction, respondTruckError,
 } = require('../services/transportTruckService');
+const {fleetTruck,activeDelegate,requestVisible,fleetNegotiations,delegationError,withFleetNames} = require('../services/transportDelegationService');
 
 const truckPayload = (body) => [
   normalizedPlate(body.plate), body.brand, body.model, body.year,
@@ -1424,10 +1425,14 @@ function calculateDistanceKm(
 
 const getOpenTransportRequests = async (req, res) => {
   try {
-    const userId = req.user.user_id;
+    const actorId = positiveId(req.user.user_id, "usuario");
 
-    const { lat, lng, radius, truck_id } = req.query;
-    const selectedTruck = truck_id == null ? null : await ownedTruck(pool, userId, truck_id);
+    const { lat, lng, radius, truck_id, fleet_id } = req.query;
+    const selectedTruck = fleet_id != null
+      ? await fleetTruck(pool,actorId,fleet_id,truck_id,{available:true})
+      : truck_id == null ? null : await ownedTruck(pool,actorId,truck_id);
+    const userId = selectedTruck?.user_id ?? actorId;
+    const requiredUsers = [...new Set([Number(userId),actorId])];
 
     const currentLat =
       lat ? parseFloat(lat) : null;
@@ -1451,7 +1456,7 @@ const getOpenTransportRequests = async (req, res) => {
         ON tr.approx_dropoff_saved_location_id = dropoff.id
       WHERE tr.status = 'open'
 
-      AND tr.user_id != $1
+      AND tr.user_id != $1 AND tr.user_id != $4
 
       -- =====================================================
       -- VISIBILIDAD DE SOLICITUD
@@ -1492,11 +1497,11 @@ const getOpenTransportRequests = async (req, res) => {
               AND sct.status =
                 'approved'
 
-              AND sp.user_id =
-                $1
+              AND sp.user_id = ANY($3::integer[])
 
               AND sp.is_active =
                 true
+            HAVING count(DISTINCT sp.user_id) = cardinality($3::integer[])
           )
         )
 
@@ -1530,8 +1535,7 @@ const getOpenTransportRequests = async (req, res) => {
               AND sct.status =
                 'approved'
 
-              AND sp.user_id =
-                $1
+              AND sp.user_id = ANY($3::integer[])
 
               AND sp.is_active =
                 true
@@ -1541,6 +1545,7 @@ const getOpenTransportRequests = async (req, res) => {
                 'viewed',
                 'accepted'
               )
+            HAVING count(DISTINCT sp.user_id) = cardinality($3::integer[])
           )
         )
       )
@@ -1567,10 +1572,10 @@ const getOpenTransportRequests = async (req, res) => {
         )
       ORDER BY tr.id DESC
       `,
-      [userId, selectedTruck?.id ?? null]
+      [userId, selectedTruck?.id ?? null, requiredUsers, actorId]
     );
 
-    let requests = result.rows;
+    let requests = result.rows.map(r=>({...r,contact_phone:null}));
 
     // Sin filtro: comportamiento actual.
     if (
@@ -1628,199 +1633,52 @@ const getOpenTransportRequests = async (req, res) => {
     return res.json(requests);
 
   } catch (error) {
-    return respondTruckError(res, error, 'Error obteniendo solicitudes');
+    return delegationError(res, error, 'Error obteniendo solicitudes');
   }
 };
 
 const createTransportNegotiation = async (req, res) => {
   try {
-    const transporterId =
-      req.user.user_id;
-
-    const { request_id } = req.body;
-
-    /// 🔥 BUSCAR SOLICITUD
-    const requestRes =
-      await pool.query(
-        `
-        SELECT *
-        FROM transport_requests
-        WHERE id = $1
-        AND status = 'open'
-        LIMIT 1
-        `,
-        [request_id]
-      );
-
-    if (
-      requestRes.rows.length === 0
-    ) {
-      return res.status(404).json({
-        error:
-          'Solicitud no encontrada',
-      });
-    }
-
-    const request =
-      requestRes.rows[0];
-
-    if (
-      request.user_id === transporterId
-    ) {
-      return res.status(400).json({
-        error:
-          'No puedes negociar tu propia solicitud',
-      });
-    }
-
-    // =====================================================
-    // 🔐 VALIDAR VISIBILIDAD DE LA SOLICITUD
-    // =====================================================
-
-    const visibilityScope =
-      request.visibility_scope ||
-      'public';
-
-    if (
-      visibilityScope ===
-      'company_network'
-    ) {
-      const accessResult =
-        await pool.query(
-          `
-          SELECT EXISTS (
-            SELECT 1
-            FROM slaughterhouse_company_transporters sct
-
-            JOIN slaughterhouse_people sp
-              ON sp.id =
-                sct.person_id
-
-            WHERE
-              sct.company_id =
-                $1
-
-              AND sct.status =
-                'approved'
-
-              AND sp.user_id =
-                $2
-
-              AND sp.is_active =
-                true
-          ) AS allowed
-          `,
-          [
-            request.requester_company_id,
-            transporterId,
-          ],
-        );
-
-      if (
-        accessResult.rows[0]
-          ?.allowed !== true
-      ) {
-        return res.status(403).json({
-          error:
-            'Esta solicitud está disponible únicamente para la red privada de transportistas de la empresa',
-        });
-      }
-    }
-
-    if (
-      visibilityScope ===
-      'selected'
-    ) {
-      const accessResult =
-        await pool.query(
-          `
-          SELECT EXISTS (
-            SELECT 1
-            FROM transport_request_invites tri
-
-            JOIN slaughterhouse_company_transporters sct
-              ON sct.id =
-                tri.company_transporter_id
-
-            JOIN slaughterhouse_people sp
-              ON sp.id =
-                sct.person_id
-
-            WHERE
-              tri.request_id =
-                $1
-
-              AND sct.company_id =
-                $2
-
-              AND sct.status =
-                'approved'
-
-              AND sp.user_id =
-                $3
-
-              AND sp.is_active =
-                true
-
-              AND tri.status IN (
-                'pending',
-                'viewed',
-                'accepted'
-              )
-          ) AS allowed
-          `,
-          [
-            request.id,
-            request.requester_company_id,
-            transporterId,
-          ],
-        );
-
-      if (
-        accessResult.rows[0]
-          ?.allowed !== true
-      ) {
-        return res.status(403).json({
-          error:
-            'No tienes invitación para esta solicitud de transporte',
-        });
-      }
-    }
-
-    if (
-      ![
-        'public',
-        'company_network',
-        'selected',
-      ].includes(
-        visibilityScope,
-      )
-    ) {
-      return res.status(403).json({
-        error:
-          'Solicitud de transporte no disponible',
-      });
-    }
-
+    const actorId = positiveId(req.user.user_id,'usuario');
+    const request_id = positiveId(req.body.request_id,'request_id');
+    const delegated = req.body.fleet_id != null;
     const outcome = await transaction(pool, async (db) => {
       const fresh = await db.query(
-        "SELECT id FROM transport_requests WHERE id = $1 AND status = 'open' FOR UPDATE",
+        "SELECT * FROM transport_requests WHERE id = $1 AND status = 'open' FOR UPDATE",
         [request_id]);
-      if (!fresh.rows.length) throw httpError(409, 'Solicitud ya no disponible');
-      const truck = await ownedTruck(db, transporterId, req.body.truck_id, {lock:true});
+      if (!fresh.rows.length) throw httpError(404, 'Solicitud no encontrada o cerrada');
+      const request = fresh.rows[0];
+      // For an associated truck its actual owner remains the contractual transporter.
+      const truck = delegated
+        ? await fleetTruck(db,actorId,req.body.fleet_id,req.body.truck_id,{lock:true,available:true})
+        : await ownedTruck(db,actorId,req.body.truck_id,{lock:true});
+      const transporterId=Number(truck.user_id ?? actorId);
+      if (Number(request.user_id)===transporterId || Number(request.user_id)===actorId)
+        throw httpError(400,'No puedes negociar tu propia solicitud');
+      if (!(await requestVisible(db,request,transporterId)) ||
+          (delegated && actorId!==transporterId && !(await requestVisible(db,request,actorId))))
+        throw httpError(403,'Solicitud de transporte no disponible para este usuario');
       const existing = await db.query(
         `SELECT * FROM transport_negotiations WHERE request_id = $1 AND truck_id = $2
           AND transporter_id = $3 AND status IN (${PROPOSAL_SQL}) LIMIT 1`,
-        [request_id, truck.id, transporterId]);
-      if (existing.rows.length) return {negotiation: existing.rows[0], created:false};
-      if (await busyTrip(db, truck.id)) throw httpError(409, 'Este camión ya tiene un viaje activo');
-      const inserted = await db.query(
-        `INSERT INTO transport_negotiations (request_id,truck_id,requester_id,transporter_id)
-          VALUES ($1,$2,$3,$4) RETURNING *`,
-        [request_id,truck.id,request.user_id,transporterId]);
-      return {negotiation:inserted.rows[0], created:true};
+        [request_id,truck.id,transporterId]);
+      if(existing.rows.length) {
+        const n=existing.rows[0];
+        if(delegated && (n.fleet_membership_id!==truck.fleet_membership_id || n.fleet_admin_user_id!==actorId))
+          throw httpError(409,'El camión ya tiene una propuesta independiente o de otra flota');
+        return {negotiation:n,request,created:false};
+      }
+      if(await busyTrip(db,truck.id))throw httpError(409,'Este camión ya tiene un viaje activo');
+      const inserted = delegated
+        ? await db.query(`INSERT INTO transport_negotiations
+            (request_id,truck_id,requester_id,transporter_id,fleet_membership_id,fleet_admin_user_id)
+            VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+            [request_id,truck.id,request.user_id,transporterId,truck.fleet_membership_id,actorId])
+        : await db.query(`INSERT INTO transport_negotiations (request_id,truck_id,requester_id,transporter_id)
+            VALUES ($1,$2,$3,$4) RETURNING *`,[request_id,truck.id,request.user_id,transporterId]);
+      return {negotiation:inserted.rows[0],request,created:true};
     });
-    const {negotiation} = outcome;
+    const {negotiation,request} = outcome;
     if (!outcome.created) return res.json(negotiation);
 
     // =====================================================
@@ -1909,10 +1767,17 @@ const createTransportNegotiation = async (req, res) => {
     } catch (notificationError) {
       console.error("TRANSPORT PROPOSAL NOTIFICATION ERROR:", notificationError);
     }
+    if(delegated && Number(negotiation.transporter_id)!==actorId) {
+      try {
+        await sendUserNotification({userId:negotiation.transporter_id,title:'Propuesta de tu flota',
+          body:'Tu administrador inició una negociación para tu camión.',
+          data:{type:'transport_negotiation',negotiation_id:negotiation.id,request_id:request.id}});
+      } catch(notificationError) { console.error('FLEET OWNER NOTIFICATION ERROR',notificationError); }
+    }
     return res.json(negotiation);
 
   } catch (error) {
-    return respondTruckError(res, error, 'Error creando negociación');
+    return delegationError(res, error, 'Error creando negociación');
   }
 };
 
@@ -1977,7 +1842,7 @@ const finalMessage =
       await getTransportNegotiationAccess(
         negotiation_id,
         senderId,
-        authCompanyId
+        authCompanyId, true
       );
 
 
@@ -2086,6 +1951,11 @@ const finalMessage =
     }
 
     /// 1. GUARDAR SQL (auditoría)
+    const isDelegatedSender = access.isFleetAdmin && !access.isTransporter;
+    const messageParameters = [negotiation_id,senderId,finalMessage,photo_url || null,
+      attachment_url || null,attachment_name || null,attachment_mime_type || null,
+      attachment_size ? Number(attachment_size) : null];
+    if(isDelegatedSender) messageParameters.push('fleet_admin');
     const result =
       await pool.query(
         `
@@ -2097,27 +1967,16 @@ const finalMessage =
           attachment_url,
           attachment_name,
           attachment_mime_type,
-          attachment_size
+          attachment_size ${isDelegatedSender ? ", sender_role" : ""}
         )
 
         VALUES (
-          $1,$2,$3,$4,$5,$6,$7,$8
+          $1,$2,$3,$4,$5,$6,$7,$8${isDelegatedSender ? ",$9" : ""}
         )
 
         RETURNING *
         `,
-        [
-          negotiation_id,
-          senderId,
-          finalMessage,
-          photo_url || null,
-          attachment_url || null,
-          attachment_name || null,
-          attachment_mime_type || null,
-          attachment_size
-            ? Number(attachment_size)
-            : null,
-        ]
+        messageParameters
       );
 
     /// 2. GUARDAR FIRESTORE (realtime)
@@ -2134,6 +1993,7 @@ const finalMessage =
     .collection('messages')
     .add({
       sender_id: senderId,
+      ...(isDelegatedSender ? {sender_role:"fleet_admin"} : {}),
       message: finalMessage,
       photo_url:
         photo_url || null,
@@ -2202,12 +2062,22 @@ const finalMessage =
     }
 
 
+    if(access.isRequesterSide && negotiation.fleet_admin_user_id &&
+      Number(negotiation.fleet_admin_user_id)!==Number(negotiation.transporter_id)) {
+      try {
+        if(await activeDelegate(pool,negotiation,negotiation.fleet_admin_user_id))
+          await sendUserNotification({userId:negotiation.fleet_admin_user_id,title:'Nuevo mensaje de transporte',
+            body:'Tienes un mensaje en una negociación de tu flota.',
+            data:{type:'transport_negotiation',negotiation_id,request_id:negotiation.request_id}});
+      } catch(notificationError) { console.error('FLEET CHAT NOTIFICATION ERROR',notificationError); }
+    }
+
     // -----------------------------------------------------
     // MENSAJE ENVIADO POR EL CAMIONERO
     // -----------------------------------------------------
 
     else if (
-      access.isTransporter
+      !access.isRequesterSide && (access.isTransporter || access.isFleetAdmin)
     ) {
 
       // ===================================================
@@ -2289,10 +2159,7 @@ const finalMessage =
   } catch (error) {
     console.error(error);
 
-    res.status(500).json({
-      error:
-        'Error enviando mensaje',
-    });
+    return delegationError(res,error,'Error enviando mensaje');
   }
 };
 
@@ -2321,7 +2188,7 @@ const getTransportMessages = async (req, res) => {
       await getTransportNegotiationAccess(
         negotiation_id,
         userId,
-        authCompanyId
+        authCompanyId, true
       );
 
 
@@ -2406,7 +2273,7 @@ const getTransportNegotiationDetails =
         await getTransportNegotiationAccess(
           negotiation_id,
           userId,
-          authCompanyId
+          authCompanyId, true
         );
 
 
@@ -2435,7 +2302,7 @@ const getTransportNegotiationDetails =
 
 
       res.json(
-        access.negotiation
+        (await withFleetNames(pool,[access.negotiation]))[0]
       );
 
 
@@ -2591,7 +2458,8 @@ const getTransportNegotiationAccess =
   async (
     negotiationId,
     userId,
-    authCompanyId
+    authCompanyId,
+    allowFleetAdmin = false
   ) => {
 
     const result =
@@ -2646,6 +2514,7 @@ const getTransportNegotiationAccess =
       );
 
 
+    const isFleetAdmin = allowFleetAdmin && await activeDelegate(pool,negotiation,userId);
     const isOriginalRequester =
       Number(
         negotiation.requester_id
@@ -2672,12 +2541,14 @@ const getTransportNegotiationAccess =
 
       allowed:
         isTransporter ||
+        isFleetAdmin ||
         isOriginalRequester ||
         isSlaughterhouseRequester,
 
       negotiation,
 
       isTransporter,
+      isFleetAdmin,
 
       isRequesterSide:
         isOriginalRequester ||
@@ -3049,7 +2920,7 @@ const getRequestNegotiations = async (req, res) => {
       );
 
     res.json(
-      result.rows
+      await withFleetNames(pool,result.rows)
     );
 
   } catch (error) {
@@ -3061,6 +2932,26 @@ const getRequestNegotiations = async (req, res) => {
     });
   }
 };
+
+const getFleetNegotiations = async (req,res) => {
+  try {
+    const rows=await fleetNegotiations(pool,positiveId(req.user.user_id,'usuario'),req.params.fleet_id);
+    return res.json(rows);
+  } catch(error) {
+    return delegationError(res,error,'Error obteniendo negociaciones de flota');
+  }
+};
+
+async function notifyFleetAcceptance(negotiation,requestId,status) {
+  const actor=negotiation.fleet_admin_user_id;
+  if(!actor || Number(actor)===Number(negotiation.transporter_id))return;
+  try {
+    if(await activeDelegate(pool,negotiation,actor))
+      await sendUserNotification({userId:actor,title:'Viaje de flota aceptado',
+        body:status==='paid'?'Viaje confirmado.':'La propuesta fue aceptada; pago pendiente.',
+        data:{type:status==='paid'?'transport_paid':'transport_negotiation',negotiation_id:negotiation.id,request_id:requestId}});
+  } catch(error) { console.error('FLEET ACCEPT NOTIFICATION ERROR',error); }
+}
 
 const acceptTransportNegotiation = async (req, res) => {
 
@@ -3239,6 +3130,9 @@ const acceptTransportNegotiation = async (req, res) => {
 
     if (request.status !== 'open') throw httpError(409, 'Solicitud ya asignada o cerrada');
     await ownedTruck(client, negotiation.transporter_id, negotiation.truck_id, {lock:true});
+    if (negotiation.fleet_membership_id && !(await activeDelegate(client,negotiation,negotiation.fleet_admin_user_id,{available:true,lock:true}))) {
+      throw httpError(409,'El camión o la autorización de flota ya no está disponible');
+    }
     if (await busyTrip(client, negotiation.truck_id, negotiation.id)) {
       throw httpError(409, 'Este camión ya está comprometido en otro viaje');
     }
@@ -3716,6 +3610,8 @@ Mis viajes → Preparar viaje.`;
       }
 
 
+      await notifyFleetAcceptance(negotiation,request.id,'paid');
+
       return res.json({
 
         success: true,
@@ -3880,6 +3776,8 @@ Mis viajes → Preparar viaje.`;
     }
 
 
+    await notifyFleetAcceptance(negotiation,request.id,'payment_pending');
+
     return res.json({
 
       success: true,
@@ -3909,7 +3807,7 @@ Mis viajes → Preparar viaje.`;
     );
 
 
-    return respondTruckError(res, error, 'Error aceptando negociación');
+    return delegationError(res, error, 'Error aceptando negociación');
 
 
   } finally {
@@ -5848,7 +5746,7 @@ const getTripTracking = async (req, res) => {
       await getTransportNegotiationAccess(
         negotiation_id,
         userId,
-        authCompanyId
+        authCompanyId, true
       );
 
 
@@ -5875,6 +5773,10 @@ const getTripTracking = async (req, res) => {
       });
     }
 
+
+    if(access.isFleetAdmin && !access.isTransporter && !access.isRequesterSide &&
+      !['paid','loading_completed','trip_active','in_trip','delivery_pending','delivered'].includes(access.negotiation.status))
+      return res.status(403).json({error:'El seguimiento está disponible después de formalizar el viaje'});
 
     const result =
       await pool.query(
@@ -6472,7 +6374,7 @@ const getTripMapData = async (
       await getTransportNegotiationAccess(
         negotiationId,
         userId,
-        authCompanyId
+        authCompanyId, true
       );
 
 
@@ -6506,6 +6408,10 @@ const getTripMapData = async (
 
     const negotiation =
       access.negotiation;
+
+    if(access.isFleetAdmin && !access.isTransporter && !access.isRequesterSide &&
+      !['paid','loading_completed','trip_active','in_trip','delivery_pending','delivered'].includes(negotiation.status))
+      return res.status(403).json({error:'El seguimiento está disponible después de formalizar el viaje'});
 
     /// DESPACHO
     const dispatchResult =
@@ -6575,6 +6481,8 @@ const getTripMapData = async (
         ) {
 
             request = requestResult.rows[0];
+            if(!access.isRequesterSide && !['paid','loading_completed','trip_active','in_trip','delivery_pending','delivered'].includes(negotiation.status))
+              request.contact_phone=null;
 
           if (
             request.approx_dropoff_saved_location_id
@@ -6622,11 +6530,11 @@ const getTripMapData = async (
     console.log('========================');
     console.log('TRACKING ENCONTRADO');
     console.log(trackingResult.rows.length);
-    console.log(trackingResult.rows);
+
     console.log('========================');
 
       console.log('====================');
-      console.log(request);
+
       console.log('====================');
 
       res.json({
@@ -10029,7 +9937,7 @@ const uploadTransportAttachment =
         await getTransportNegotiationAccess(
           negotiationId,
           userId,
-          authCompanyId
+          authCompanyId, true
         );
 
 
@@ -10339,6 +10247,7 @@ const previewEstanciaRouteCopy = async (req, res) => {
 };
 
 module.exports = {
+  getFleetNegotiations,
   registerTruck,
   registerFleetTruck,
   getMyTrucks,

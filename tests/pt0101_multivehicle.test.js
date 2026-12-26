@@ -21,6 +21,7 @@ function harness(handler, notifications = []) {
     require(name){
       if(name==='../config/db')return {pool};
       if(name==='../services/transportTruckService')return helper;
+      if(name==='../services/transportDelegationService')return require('../src/services/transportDelegationService');
       if(name==='crypto')return require('node:crypto');
       if(name==='../services/notificationService')return {
         sendUserNotification:async(v)=>notifications.push(v),
