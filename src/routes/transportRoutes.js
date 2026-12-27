@@ -33,6 +33,8 @@ const upload =
   require('../middleware/uploadMiddleware');
 
 const {
+  getTripTrackingSettings,
+  setTripTrackingSettings,
   registerTruck,
   registerFleetTruck,
   getMyTrucks,
@@ -466,5 +468,8 @@ router.post(
   requireAuth,
   acceptTransportConsent
 );
+
+router.get('/trip-tracking-settings/:negotiation_id',requireAuth,getTripTrackingSettings);
+router.put('/trip-tracking-settings/:negotiation_id',requireAuth,setTripTrackingSettings);
 
 module.exports = router;

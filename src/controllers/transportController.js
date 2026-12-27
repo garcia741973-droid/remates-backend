@@ -35,6 +35,7 @@ const {
 } = require('../services/transportTruckService');
 const {fleetTruck,activeDelegate,requestVisible,fleetNegotiations,delegationError,withFleetNames} = require('../services/transportDelegationService');
 const {createDirectedRequest,onlineError}=require('../services/transportOnlineService');
+const tracking=require('../services/transportTrackingService');
 
 const truckPayload = (body) => [
   normalizedPlate(body.plate), body.brand, body.model, body.year,
@@ -859,140 +860,25 @@ const getSharedGuide = async (req, res) => {
   }
 };
 
-const createPublicTracking = async (req, res) => {
-
-  try {
-
-    const {
-      negotiation_id,
-    } = req.params;
-
-    const {
-      driver_name,
-    } = req.body;
-
-
-    const userId =
-      req.user.user_id;
-
-
-    const authCompanyId =
-      req.user.company_id || null;
-
-
-    // =====================================================
-    // 🔐 VALIDAR ACCESO
-    // =====================================================
-
-    const access =
-      await getTransportNegotiationAccess(
-        negotiation_id,
-        userId,
-        authCompanyId
-      );
-
-
-    if (
-      !access.exists
-    ) {
-
-      return res.status(404).json({
-
-        error:
-          'Negociación no encontrada',
-      });
-    }
-
-
-    if (
-      !access.allowed
-    ) {
-
-      return res.status(403).json({
-
-        error:
-          'No autorizado',
-      });
-    }
-
-
-    // =====================================================
-    // 🔗 SI YA EXISTE UNO ACTIVO, DEVOLVERLO
-    // =====================================================
-
-    const existing =
-      await pool.query(
-        `
-        SELECT *
-        FROM transport_public_tracking
-        WHERE negotiation_id = $1
-          AND active = true
-        LIMIT 1
-        `,
-        [
-          negotiation_id,
-        ]
-      );
-
-
-    if (
-      existing.rows.length > 0
-    ) {
-
-      return res.json(
-        existing.rows[0]
-      );
-    }
-
-
-    // =====================================================
-    // 🔑 CREAR NUEVO ENLACE
-    // =====================================================
-
-    const token =
-      crypto
-        .randomBytes(16)
-        .toString('hex');
-
-
-    const result =
-      await pool.query(
-        `
-        INSERT INTO transport_public_tracking (
-          negotiation_id,
-          token,
-          driver_name
-        )
-        VALUES ($1,$2,$3)
-        RETURNING *
-        `,
-        [
-          negotiation_id,
-          token,
-          driver_name,
-        ]
-      );
-
-
-    res.json(
-      result.rows[0]
-    );
-
-
-  } catch (error) {
-
-    console.error(
-      'CREATE PUBLIC TRACKING ERROR:',
-      error
-    );
-
-
-    res.status(500).json({
-
-      error:
-        'Error creando tracking público',
+const createPublicTracking = async(req,res)=>{
+  try{
+    const id=positiveId(req.params.negotiation_id,'negotiation_id');
+    const access=await getTransportNegotiationAccess(id,req.user.user_id,req.user.company_id||null);
+    if(!access.exists)throw httpError(404,'Viaje no encontrado');
+    if(!access.allowed)throw httpError(403,'No autorizado');
+    const data=await transaction(pool,async db=>{
+      const n=await tracking.locked(db,id);
+      tracking.requireFormal(n);
+      if(tracking.mode(n)!=='internal')throw httpError(409,'El viaje no utiliza GPS de Plaza Ganadera');
+      await db.query("UPDATE transport_public_tracking SET active=false WHERE negotiation_id=$1 AND active=true AND COALESCE(expires_at,created_at+interval '48 hours')<=NOW()",[id]);
+      const existing=await db.query("SELECT * FROM transport_public_tracking WHERE negotiation_id=$1 AND active=true AND COALESCE(expires_at,created_at+interval '48 hours')>NOW() LIMIT 1",[id]);
+      if(existing.rows.length)return existing.rows[0];
+      const r=await db.query("INSERT INTO transport_public_tracking(negotiation_id,token,driver_name,expires_at) VALUES($1,$2,$3,NOW()+interval '48 hours') RETURNING *",[id,crypto.randomBytes(16).toString('hex'),req.body?.driver_name||null]);
+      return r.rows[0];
     });
-  }
+    res.set?.('Cache-Control','no-store');
+    return res.json(data);
+  }catch(e){return tracking.trackingError(res,e);}
 };
 
 const getPublicTracking = async (req, res) => {
@@ -1034,6 +920,9 @@ const getPublicTracking = async (req, res) => {
 
       WHERE tpt.token = $1
       AND tpt.active = true
+      AND COALESCE(tpt.expires_at,tpt.created_at+interval '48 hours')>NOW()
+      AND tn.status IN ('paid','loading_completed','trip_active','in_trip','delivery_pending')
+      AND COALESCE(to_jsonb(tn)->>'tracking_mode','internal')='internal'
       LIMIT 1
       `,
       [token]
@@ -1045,6 +934,7 @@ const getPublicTracking = async (req, res) => {
       });
     }
 
+    res.set?.('Cache-Control','no-store');
     res.json(trackingRes.rows[0]);
 
   } catch (error) {
@@ -4579,6 +4469,15 @@ const createDispatch = async (req, res) => {
       });
     }
 
+    if (!tracking.formal(negotiation)) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({error:'El viaje no está contratado o ya finalizó'});
+    }
+    try {tracking.coordinates(pickup_lat,pickup_lng,true);} catch(e) {
+      await client.query('ROLLBACK');
+      return tracking.trackingError(res,e);
+    }
+
     // =====================================================
     // VER SI ESTE TRANSPORTE PERTENECE A UNA TROPA
     // DE FRIGORÍFICO
@@ -4835,7 +4734,7 @@ const createDispatch = async (req, res) => {
           userId,
           `🚛 Carga despachada correctamente.
 
-📍 Punto de carga registrado.
+${pickup_lat!=null&&pickup_lng!=null?'📍 Punto de carga registrado.':'Carga registrada sin punto GPS.'}
 ✍️ Firma registrada por: ${signed_by}
 🕒 Hora: ${localTimeFormatted}
 
@@ -4920,7 +4819,7 @@ const createDispatch = async (req, res) => {
             message:
               `🚛 Carga despachada correctamente.
 
-📍 Punto de carga registrado.
+${pickup_lat!=null&&pickup_lng!=null?'📍 Punto de carga registrado.':'Carga registrada sin punto GPS.'}
 ✍️ Firma registrada por: ${signed_by}
 🕒 Hora: ${localTimeFormatted}
 
@@ -5036,295 +4935,41 @@ const createDispatch = async (req, res) => {
   }
 };
 
-const prepareTrip = async (req, res) => {
-  try {
-    const userId =
-      req.user.user_id;
-
-    const {
-      negotiation_id,
-    } = req.body;
-
-    const negotiationRes =
-      await pool.query(
-        `
-        SELECT *
-        FROM transport_negotiations
-        WHERE id = $1
-        AND transporter_id = $2
-        AND status = 'paid'
-        LIMIT 1
-        `,
-        [
-          negotiation_id,
-          userId,
-        ]
-      );
-
-    if (
-      negotiationRes.rows.length === 0
-    ) {
-      return res.status(404).json({
-        error:
-          'Negociación no válida',
-      });
-    }
-
-    await pool.query(
-      `
-      UPDATE transport_negotiations
-      SET status = 'trip_active'
-      WHERE id = $1
-      `,
-      [negotiation_id]
-    );
-
-    res.json({
-      success: true,
-    });
-
-  } catch (error) {
-    console.error(error);
-
-    res.status(500).json({
-      error:
-        'Error preparando viaje',
-    });
-  }
+// PT04: no GPS is required to prepare, start or finish a paid trip.
+const tripAction=action=>async(req,res)=>{
+  try{return res.json(await tracking.progress(pool,req.user.user_id,req.body||{},action));}
+  catch(e){return tracking.trackingError(res,e);}
 };
+const prepareTrip=tripAction('prepare');
+const startTrip=tripAction('start');
+const finishTrip=tripAction('finish');
+const saveTracking=tripAction('point');
 
-const saveTracking = async (req, res) => {
-  try {
-    const userId = req.user.user_id;
-
-    const {
-      negotiation_id,
-      latitude,
-      longitude,
-      speed,
-      tracked_at,
-    } = req.body;
-
-    const negotiationRes =
-      await pool.query(
-        `
-        SELECT *
-        FROM transport_negotiations
-        WHERE id = $1
-        LIMIT 1
-        `,
-        [negotiation_id]
-      );
-
-    if (
-      negotiationRes.rows.length === 0
-    ) {
-      return res.status(404).json({
-        error: 'Negociación no encontrada',
-      });
+const trackingSettings=write=>async(req,res)=>{
+  try{
+    const uid=req.user.user_id,id=positiveId(req.params.negotiation_id,'negotiation_id');
+    const access=await getTransportNegotiationAccess(id,uid,req.user.company_id||null,true);
+    if(!access.exists)throw httpError(404,'Viaje no encontrado');
+    if(!access.allowed)throw httpError(403,'No autorizado');
+    const result=await tracking.settings(pool,id,uid,access,write?(req.body||{}):undefined);
+    if(result.notice){
+      // SQL is authoritative. Only generic text is mirrored; no external URL.
+      try{
+        const {id:sqlId,...notice}=result.notice;
+        await admin.firestore().collection('transport_negotiations').doc(String(id)).collection('messages')
+          .doc('pt04_'+sqlId).set({...notice,system:true,message_kind:'tracking_settings',created_at:admin.firestore.FieldValue.serverTimestamp()});
+      }catch(e){console.error('PT04 chat mirror failed');}
     }
-
-    const negotiation =
-      negotiationRes.rows[0];
-
-    /// PRIMERO VALIDAR QUE SEA EL CAMIONERO
-    if (
-      negotiation.transporter_id !== userId
-    ) {
-      return res.status(403).json({
-        error:
-          'Solo el camionero puede enviar ubicación',
-      });
-    }
-
-    /// SI ES EL PRIMER TRACKING → ARRANCA EL VIAJE
-    if (!negotiation.trip_started_at) {
-      await pool.query(
-        `
-        UPDATE transport_negotiations
-        SET
-          status = 'trip_active',
-          trip_started_at = NOW(),
-          real_origin_lat = $1,
-          real_origin_lng = $2
-        WHERE id = $3
-        `,
-        [
-          latitude,
-          longitude,
-          negotiation_id,
-        ]
-      );
-    }
-
-    /// GUARDAR TRACKING
-    const result =
-      await pool.query(
-        `
-        INSERT INTO transport_trip_tracking (
-          negotiation_id,
-          latitude,
-          longitude,
-          speed,
-          tracked_at
-        )
-        VALUES ($1,$2,$3,$4,$5)
-        RETURNING *
-        `,
-        [
-          negotiation_id,
-          latitude,
-          longitude,
-          speed || 0,
-          tracked_at,
-        ]
-      );
-
-    res.json(
-      result.rows[0]
-    );
-
-  } catch (error) {
-    console.error(error);
-
-    res.status(500).json({
-      error: 'Error guardando tracking',
-    });
-  }
+    res.set?.('Cache-Control','no-store');
+    return res.json(result.data);
+  }catch(e){return tracking.trackingError(res,e);}
 };
-
-const startTrip = async (req, res) => {
-  try {
-    const userId = req.user.user_id;
-
-    const { negotiation_id } = req.body;
-
-    const negotiationRes = await pool.query(
-      `
-      SELECT *
-      FROM transport_negotiations
-      WHERE id = $1
-      LIMIT 1
-      `,
-      [negotiation_id]
-    );
-
-    if (negotiationRes.rows.length === 0) {
-      return res.status(404).json({
-        error: 'Negociación no encontrada',
-      });
-    }
-
-    const negotiation = negotiationRes.rows[0];
-
-    if (negotiation.transporter_id !== userId) {
-      return res.status(403).json({
-        error:
-          'Solo el camionero puede iniciar viaje',
-      });
-    }
-
-    await pool.query(
-      `
-      UPDATE transport_negotiations
-      SET
-        status = 'trip_active',
-        trip_started_at = NOW()
-      WHERE id = $1
-      `,
-      [negotiation_id]
-    );
-
-    res.json({
-      success: true,
-      message: 'Viaje iniciado correctamente',
-    });
-
-  } catch (error) {
-    console.error(error);
-
-    res.status(500).json({
-      error: 'Error iniciando viaje',
-    });
-  }
-};
-
-const finishTrip = async (req, res) => {
-  try {
-    const userId = req.user.user_id;
-
-    const {
-      negotiation_id,
-      latitude,
-      longitude,
-    } = req.body;
-
-    const negotiationRes =
-      await pool.query(
-        `
-        SELECT *
-        FROM transport_negotiations
-        WHERE id = $1
-        LIMIT 1
-        `,
-        [negotiation_id]
-      );
-
-    if (
-      negotiationRes.rows.length === 0
-    ) {
-      return res.status(404).json({
-        error: 'Negociación no encontrada',
-      });
-    }
-
-    const negotiation =
-      negotiationRes.rows[0];
-
-    if (
-      negotiation.transporter_id !== userId
-    ) {
-      return res.status(403).json({
-        error:
-          'Solo el camionero puede finalizar el viaje',
-      });
-    }
-
-    await pool.query(
-      `
-      UPDATE transport_negotiations
-      SET
-        status = 'delivery_pending',
-        delivered_at = NOW(),
-        real_destination_lat = $1,
-        real_destination_lng = $2
-      WHERE id = $3
-      `,
-      [
-        latitude,
-        longitude,
-        negotiation_id,
-      ]
-    );
-
-    res.json({
-      success: true,
-      message:
-        'Viaje finalizado correctamente',
-    });
-
-  } catch (error) {
-    console.error(error);
-
-    res.status(500).json({
-      error:
-        'Error finalizando viaje',
-    });
-  }
-};
+const getTripTrackingSettings=trackingSettings(false);
+const setTripTrackingSettings=trackingSettings(true);
 
 const createDeliveryReport =
   async (req, res) => {
+    let client, committed=false;
     try {
       const userId =
         req.user.user_id;
@@ -5354,13 +4999,15 @@ const createDeliveryReport =
         event_local_time,
       } = req.body;
 
+      client=await pool.connect();
+      await client.query('BEGIN');
       const negotiationRes =
-        await pool.query(
+        await client.query(
           `
           SELECT *
           FROM transport_negotiations
           WHERE id = $1
-          LIMIT 1
+          LIMIT 1 FOR UPDATE
           `,
           [negotiation_id]
         );
@@ -5392,8 +5039,12 @@ const createDeliveryReport =
         });
       }
 
+      if (!tracking.formal(negotiation) || negotiation.status==='paid') {
+        return res.status(409).json({error:'El viaje debe estar iniciado'});
+      }
+      try {tracking.coordinates(delivery_lat,delivery_lng,true);} catch(e){return tracking.trackingError(res,e);}
       const result =
-        await pool.query(
+        await client.query(
           `
           INSERT INTO transport_delivery_reports (
             negotiation_id,
@@ -5451,14 +5102,14 @@ const createDeliveryReport =
             ]
         );
 
-      await pool.query(
+      await client.query(
         `
         UPDATE transport_negotiations
         SET
           status = 'delivered',
           delivered_at = NOW(),
-          real_destination_lat = $2,
-          real_destination_lng = $3,
+          real_destination_lat = COALESCE($2,real_destination_lat),
+          real_destination_lng = COALESCE($3,real_destination_lng),
           chat_available_until = NOW() + INTERVAL '48 hours'
         WHERE id = $1
         `,
@@ -5473,7 +5124,7 @@ const createDeliveryReport =
       // ✅ CERRAR TAMBIÉN LA SOLICITUD DE TRANSPORTE
       // =====================================================
 
-      await pool.query(
+      await client.query(
         `
         UPDATE transport_requests
         SET status = 'delivered'
@@ -5485,7 +5136,7 @@ const createDeliveryReport =
         ]
       );
 
-      await pool.query(
+      await client.query(
         `
         INSERT INTO transport_trip_events (
           negotiation_id,
@@ -5525,7 +5176,7 @@ const createDeliveryReport =
         ]
       );
 
-      await pool.query(
+      await client.query(
         `
         UPDATE transport_public_tracking
         SET active = false
@@ -5546,7 +5197,7 @@ const createDeliveryReport =
 
 🪪 CI: ${receiver_ci}
 
-📍 Punto final registrado.
+${delivery_lat!=null&&delivery_lng!=null?'📍 Punto final registrado.':'Entrega registrada sin punto GPS.'}
 
 📝 Observaciones:
 
@@ -5556,7 +5207,7 @@ ${notes && notes.trim().length > 0 ? notes : 'Sin observaciones'}`;
       // SQL CHAT
       // =====================================================
 
-      await pool.query(
+      await client.query(
         `
         INSERT INTO transport_negotiation_messages (
           negotiation_id,
@@ -5586,23 +5237,6 @@ ${notes && notes.trim().length > 0 ? notes : 'Sin observaciones'}`;
       // FIRESTORE CHAT
       // =====================================================
 
-      await admin
-        .firestore()
-        .collection('transport_negotiations')
-        .doc(negotiation_id.toString())
-        .collection('messages')
-        .add({
-          sender_id: userId,
-          system: true,
-          message: deliveryMessage,
-          photo_url: delivery_photo_url,
-          signature_url: receiver_signature_url,
-          lat: delivery_lat,
-          lng: delivery_lng,
-          created_at:
-            admin.firestore.FieldValue.serverTimestamp(),
-        });
-
       // =====================================================
       // 💬 MENSAJE 2: CIERRE DEL VIAJE
       // SQL + FIRESTORE
@@ -5625,7 +5259,7 @@ Gracias por utilizar Plaza Ganadera Transporte.
       // SQL CHAT
       // =====================================================
 
-      await pool.query(
+      await client.query(
         `
         INSERT INTO transport_negotiation_messages (
           negotiation_id,
@@ -5648,6 +5282,29 @@ Gracias por utilizar Plaza Ganadera Transporte.
       // =====================================================
       // FIRESTORE CHAT
       // =====================================================
+
+      await client.query('COMMIT');
+      committed=true;
+      client.release();
+      client=null;
+      // SQL completion is authoritative; notification failures cannot undo delivery.
+      try {
+      await admin
+        .firestore()
+        .collection('transport_negotiations')
+        .doc(negotiation_id.toString())
+        .collection('messages')
+        .add({
+          sender_id: userId,
+          system: true,
+          message: deliveryMessage,
+          photo_url: delivery_photo_url ?? null,
+          signature_url: receiver_signature_url ?? null,
+          lat: delivery_lat ?? null,
+          lng: delivery_lng ?? null,
+          created_at:
+            admin.firestore.FieldValue.serverTimestamp(),
+        });
 
       await admin
         .firestore()
@@ -5737,6 +5394,7 @@ Gracias por utilizar Plaza Ganadera Transporte.
         },
       });
 
+      } catch(e) { console.error('PT04 delivery notification failed'); }
       res.json(
         result.rows[0]
       );
@@ -5748,6 +5406,8 @@ Gracias por utilizar Plaza Ganadera Transporte.
         error:
           'Error creando planilla de entrega',
       });
+    } finally {
+      if(client){if(!committed){try{await client.query('ROLLBACK')}catch(_){}} client.release();}
     }
   };
 
@@ -9540,6 +9200,10 @@ const getLocationRoutes = async (
 const getSharedTripMap = async (req, res) => {
   try {
     const { negotiation_id } = req.params;
+    const access=await getTransportNegotiationAccess(negotiation_id,req.user.user_id,req.user.company_id||null);
+    if(!access.exists)return res.status(404).json({error:'Viaje no encontrado'});
+    if(!access.allowed)return res.status(403).json({error:'No autorizado'});
+
 
     const negotiationRes =
       await pool.query(
@@ -10274,6 +9938,8 @@ const previewEstanciaRouteCopy = async (req, res) => {
 };
 
 module.exports = {
+  getTripTrackingSettings,
+  setTripTrackingSettings,
   getFleetNegotiations,
   registerTruck,
   registerFleetTruck,

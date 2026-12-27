@@ -22,6 +22,7 @@ function harness(handler, notifications = []) {
       if(name==='../config/db')return {pool};
       if(name==='../services/transportTruckService')return helper;
       if(name==='../services/transportDelegationService')return require('../src/services/transportDelegationService');
+      if(name==='../services/transportTrackingService')return require('../src/services/transportTrackingService');
       if(name==='../services/transportOnlineService')return require('../src/services/transportOnlineService');
       if(name==='crypto')return require('node:crypto');
       if(name==='../services/notificationService')return {

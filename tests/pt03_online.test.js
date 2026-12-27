@@ -16,7 +16,7 @@ function harness(fn,uid=2){
  const module={exports:{}};
  vm.runInNewContext(source,{module,exports:module.exports,console:{log(){},error(){}},process,require(n){
   if(n==='../config/db')return {pool};if(n==='../services/transportTruckService')return truckHelper;
-  if(n==='../services/transportDelegationService')return delegation;if(n==='../services/transportOnlineService')return online;
+  if(n==='../services/transportDelegationService')return delegation;if(n==='../services/transportTrackingService')return require('../src/services/transportTrackingService');if(n==='../services/transportOnlineService')return online;
   if(n==='../services/notificationService')return {sendUserNotification:async v=>notifications.push(v),sendSlaughterhouseOperatorNotification:async v=>notifications.push(v)};
   if(n==='crypto')return require('node:crypto');return {};
  }});
