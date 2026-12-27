@@ -21,6 +21,7 @@ function harness(handler,uid=1){
   if(name==='firebase-admin')return firebase;
   if(name==='../services/transportTruckService')return truckHelper;
   if(name==='../services/transportDelegationService')return delegate;
+      if(name==='../services/transportOnlineService')return require('../src/services/transportOnlineService');
   if(name==='../services/notificationService')return {sendUserNotification:async v=>notifications.push(v),sendSlaughterhouseOperatorNotification:async v=>notifications.push(v)};
   if(name==='crypto')return require('node:crypto');
   return {};

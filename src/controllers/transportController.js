@@ -34,6 +34,7 @@ const {
   ownedTruck, busyTrip, transaction, respondTruckError,
 } = require('../services/transportTruckService');
 const {fleetTruck,activeDelegate,requestVisible,fleetNegotiations,delegationError,withFleetNames} = require('../services/transportDelegationService');
+const {createDirectedRequest,onlineError}=require('../services/transportOnlineService');
 
 const truckPayload = (body) => [
   normalizedPlate(body.plate), body.brand, body.model, body.year,
@@ -1246,6 +1247,21 @@ const createTransportRequest = async (req, res) => {
     } = req.body;
 
 
+    if(req.body.target_truck_id != null || req.body.target_request_key != null) {
+      if(requesterCompanyId) throw httpError(400,'Las solicitudes corporativas se gestionan desde su flujo actual');
+      const directed=await createDirectedRequest(pool,positiveId(userId,'usuario'),req.body);
+      if(directed.created) {
+        for(const recipient of directed.recipients){
+          try {
+            await sendUserNotification({userId:recipient,title:'Solicitud para tu camión',
+              body:'Un cliente seleccionó tu camión en el mapa.',
+              data:{type:'new_transport_request',request_id:directed.request.id,truck_id:directed.request.target_truck_id,directed:true}});
+          } catch(notificationError) { console.error('DIRECTED REQUEST NOTIFICATION ERROR',notificationError); }
+        }
+      }
+      return res.json(directed.request);
+    }
+
     const result =
       await pool.query(
         `
@@ -1377,10 +1393,7 @@ const createTransportRequest = async (req, res) => {
     );
 
 
-    res.status(500).json({
-      error:
-        'Error creando solicitud',
-    });
+    return onlineError(res,error,'Error creando solicitud');
   }
 };
 
@@ -1469,6 +1482,17 @@ const getOpenTransportRequests = async (req, res) => {
           tr.visibility_scope,
           'public'
         ) = 'public'
+
+        OR
+        (
+          tr.visibility_scope='truck_targeted'
+          AND EXISTS (
+            SELECT 1 FROM transporter_trucks target
+            WHERE target.id=(to_jsonb(tr)->>'target_truck_id')::integer
+              AND target.user_id=$1 AND target.is_active=true
+              AND ($2::integer IS NULL OR target.id=$2)
+          )
+        )
 
         OR
 
@@ -1575,7 +1599,7 @@ const getOpenTransportRequests = async (req, res) => {
       [userId, selectedTruck?.id ?? null, requiredUsers, actorId]
     );
 
-    let requests = result.rows.map(r=>({...r,contact_phone:null}));
+    let requests = result.rows.map(({target_request_key,...r})=>({...r,contact_phone:null}));
 
     // Sin filtro: comportamiento actual.
     if (
@@ -1655,7 +1679,10 @@ const createTransportNegotiation = async (req, res) => {
       const transporterId=Number(truck.user_id ?? actorId);
       if (Number(request.user_id)===transporterId || Number(request.user_id)===actorId)
         throw httpError(400,'No puedes negociar tu propia solicitud');
-      if (!(await requestVisible(db,request,transporterId)) ||
+      if(request.visibility_scope==='truck_targeted') {
+        if(Number(request.target_truck_id)!==Number(truck.id))
+          throw httpError(403,'Solicitud dirigida a otro camión');
+      } else if (!(await requestVisible(db,request,transporterId)) ||
           (delegated && actorId!==transporterId && !(await requestVisible(db,request,actorId))))
         throw httpError(403,'Solicitud de transporte no disponible para este usuario');
       const existing = await db.query(

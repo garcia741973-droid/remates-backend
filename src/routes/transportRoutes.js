@@ -3,6 +3,16 @@ const router = express.Router();
 
 const { requireAuth } = require('../middleware/authMiddleware');
 
+// PT03: temporary commercial map, unrelated to trip tracking.
+const online = require('../services/transportOnlineService').createOnlineHandlers(require('../config/db').pool);
+router.get('/online-trucks',requireAuth,online.list);
+router.get('/online-trucks/:truck_id',requireAuth,online.detail);
+router.get('/trucks/:truck_id/online',requireAuth,online.mine);
+router.post('/trucks/:truck_id/online/start',requireAuth,online.start);
+router.put('/trucks/:truck_id/online/refresh',requireAuth,online.refresh);
+router.delete('/trucks/:truck_id/online',requireAuth,online.stop);
+
+
 // PT01.02 — administration only; ownership and trip access remain unchanged.
 const fleet = require('../services/transportFleetService').createFleetHandlers(require('../config/db').pool);
 router.post('/fleets', requireAuth, fleet.create);
